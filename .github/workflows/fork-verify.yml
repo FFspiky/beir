@@ -1,0 +1,76 @@
+name: Fork Verify PR 237
+on:
+  push:
+    branches: ["ci/verify-pr-237"]
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install lightweight test dependencies
+        run: python -m pip install --upgrade pip pytest numpy tqdm pytrec-eval-terrier "elasticsearch>=8,<9"
+      - name: Run PR regression tests
+        run: PYTHONPATH=. pytest -v tests/test_base_search.py
+      - name: Verify BM25Search, SparseSearch, and BaseSearch ABC edge cases
+        run: |
+          PYTHONPATH=. python - <<'PY'
+          from unittest.mock import MagicMock, patch
+          import numpy as np
+          import pytest
+          from beir.retrieval.evaluation import EvaluateRetrieval
+          from beir.retrieval.search import BaseSearch
+          from beir.retrieval.search.lexical import BM25Search
+          from beir.retrieval.search.sparse import SparseSearch
+
+          # 1. Incomplete subclass without search() must still fail
+          class MissingSearch(BaseSearch):
+              pass
+          with pytest.raises(TypeError, match="search"):
+              MissingSearch()
+
+          # 2. Search-only subclass works and raises NotImplementedError for file methods
+          class SearchOnly(BaseSearch):
+              def search(self, corpus, queries, top_k, **kwargs):
+                  return {qid: {next(iter(corpus)): 1.0} for qid in queries}
+          s = SearchOnly()
+          assert s.search({"d1": {"text": "hi"}}, {"q1": "hi"}, 1) == {"q1": {"d1": 1.0}}
+          with pytest.raises(NotImplementedError):
+              s.encode({}, {})
+          with pytest.raises(NotImplementedError):
+              s.search_from_files("q.pkl", ["c.pkl"], top_k=1)
+
+          # 3. BM25Search can be instantiated and evaluated with mocked ElasticSearch
+          with patch("beir.retrieval.search.lexical.bm25_search.ElasticSearch") as mock_es_cls:
+              mock_es = MagicMock()
+              mock_es.lexical_multisearch.return_value = [{"hits": [("d2", 2.5), ("d1", 1.2)]}]
+              mock_es_cls.return_value = mock_es
+              bm25 = BM25Search(index_name="test-idx", initialize=False)
+              retriever = EvaluateRetrieval(bm25, k_values=[1, 2])
+              res = retriever.retrieve({"d1": {"text": "a"}, "d2": {"text": "b"}}, {"q1": "b"})
+              assert res == {"q1": {"d2": 2.5, "d1": 1.2}}
+              with pytest.raises(NotImplementedError):
+                  bm25.encode({}, {})
+              with pytest.raises(NotImplementedError):
+                  bm25.search_from_files("q.pkl", ["c.pkl"], top_k=1)
+
+          # 4. SparseSearch multi-query ranking & evaluation metrics
+          model = MagicMock()
+          model.encode_corpus.return_value = np.array([[1.0, 0.0], [0.0, 1.0], [0.5, 0.5]])
+          model.encode_query.side_effect = [np.array([1.0, 0.0]), np.array([0.0, 1.0])]
+          sp = SparseSearch(model)
+          ev = EvaluateRetrieval(sp, k_values=[1, 2])
+          corpus = {"d1": {"text": "a"}, "d2": {"text": "b"}, "d3": {"text": "ab"}}
+          results = ev.retrieve(corpus, {"q1": "a", "q2": "b"}, query_weights=True)
+          assert results["q1"] == {"d1": 1.0, "d3": 0.5}
+          assert results["q2"] == {"d2": 1.0, "d3": 0.5}
+          ndcg, _map, recall, precision = ev.evaluate({"q1": {"d1": 1}, "q2": {"d2": 1}}, results, [1, 2])
+          assert ndcg["NDCG@1"] == 1.0
+          print("ALL BEIR EDGE CHECKS PASSED")
+          PY
